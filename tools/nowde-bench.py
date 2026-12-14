@@ -1023,10 +1023,13 @@ def elect_claims(report, a, b):
     check(report, 'then claim B: A yields to standby', ra == 'standby', f"A {ra}")
 
 
-def elect_takeover(report, a, b_pattern):
-    """B sends, A standby; B's host goes silent (the caller closed B's port): B stops after 5 s,
-    A takes over after 3 s with company -- B's own slave frames, once B is no live sender.
-    Returns B's port, reopened: its host is back."""
+def elect_takeover(report, a, b):
+    """B sends, A standby; B's host goes silent: B stops after 5 s, A takes over after 3 s with
+    company -- B's own slave frames, once B is no live sender. Silent = this host sends B nothing:
+    a node judges its host by the claims and MEDIA_SYNC it receives (Election::hostDriving), never
+    by the USB port. B's port stays open: reopening a port while another one's callbacks flow
+    deadlocks python-rtmidi on macOS (14/12, hmini25: RtMidiIn::openPort held the GIL while CoreMIDI's
+    input thread waited for it in the callback; the run hung 25 min). Then B's host is back."""
     end, ra = time.time() + TAKEOVER_S, None
     t0 = time.time()
     while time.time() < end:
@@ -1035,11 +1038,9 @@ def elect_takeover(report, a, b_pattern):
         if ra == 'master':
             break
     check(report, "B's host silent: A takes over", ra == 'master', f"A {ra} after {time.time() - t0:.1f} s")
-    b = Port(b_pattern, wait_s=5.0)
     rb = role_seen(b)
     check(report, "B's host back: B stays standby or slave, never a second sender", rb in ('standby', 'slave'),
           f"B {rb}")
-    return b
 
 
 def elect_pin(report, a, b):
@@ -1102,8 +1103,7 @@ def cmd_elect(a):
             raise CouldNotRun('--a / --b must run Nowde 3 (HELLO gen 3)')
         elect_claims(report, na, nb_)
         if 'takeover' in a.only:
-            nb_.close()
-            nb_ = elect_takeover(report, na, a.b)
+            elect_takeover(report, na, nb_)
         if 'pin' in a.only:
             elect_pin(report, na, nb_)
         if legacy and 'legacy' in a.only:
