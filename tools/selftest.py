@@ -437,10 +437,25 @@ check(not nb.booted_since(None, 100.0, 104.0), "lr-set: no HELLO proves nothing"
 
 
 class FakeNode:
-    """The node's side of SET_ROLE / SET_LOCAL_LAYER: each answers CONFIG_STATE with its layer."""
+    """The node's side of SET_ROLE / SET_LOCAL_LAYER: each answers CONFIG_STATE with its layer, its
+    resolved role and the origin it follows. Roles as src/nowde_state.cpp applyRole(): `auto` resolves
+    by board (`auto_as`: a DevKit `legacy`, an AtomS3R `master`); SLAVE clears the sender, MASTER sets
+    it, LEGACY leaves it as it was -- the 14/12 rig's leftover beaconing sender."""
 
-    def __init__(self, pattern, layer):
+    ROLE_CODE = {'slave': 0, 'master': 1, 'legacy': 2}
+
+    def __init__(self, pattern, layer, role='legacy', auto_as='legacy', origin=None, since_sync=0x3FFF):
         self.pattern, self.name, self.layer, self.sent, self.out = pattern, 'Nowde - ' + pattern, layer, [], []
+        self.role, self.auto_as, self.origin, self.sender = role, auto_as, origin, role == 'master'
+        self.info, self.logs, self.since_sync = {}, [], since_sync
+
+    def hello(self):
+        self.info = {'role': self.role, 'ms_since_sync': self.since_sync}
+        return self.info
+
+    def log_count(self, pattern):
+        import re
+        return sum(1 for _, t in self.logs if re.search(pattern, t))
 
     def mark(self):
         return len(self.out)
@@ -449,8 +464,16 @@ class FakeNode:
         self.sent.append(payload)
         if payload[1] == nx.CMD_SET_LOCAL_LAYER:
             self.layer = bytes(payload[2:]).decode('ascii')
+        if payload[1] == nx.CMD_SET_ROLE:
+            self.role = {0: 'slave', 1: 'master'}.get(payload[2], self.auto_as)
+            if self.role == 'slave':
+                self.sender = False
+            elif self.role == 'master':
+                self.sender = True
         if payload[1] in (nx.CMD_SET_ROLE, nx.CMD_SET_LOCAL_LAYER):
-            self.out.append(nx.config_state(role=1, board=2, layer=self.layer))
+            mac = [0x44, 0xB1, 0x76] + list(bytes.fromhex(self.origin)) if self.origin else None
+            self.out.append(nx.config_state(role=self.ROLE_CODE[self.role], board=2, layer=self.layer,
+                                            stop_on_link_lost=True, origin=mac))
 
     def wait_for(self, cmd, timeout=2.0, mark=None):
         return next((nx.parse(m)[1] for m in self.out[mark or 0:] if m[1] == cmd), None)
@@ -467,6 +490,47 @@ nb.take(fn, 'slave')   # a second take (lr re-opens ports) must not forget the f
 nb._restore([fn, fw])
 check(fn.layer == '-' and fw.layer == 'garden' and not nb._layers_before, "restore: each node back on its own layer")
 check(nb.WALK_LAYER == '*', "walk streams on the wildcard: the far node is out of the tool's reach")
+
+# 14/12 rig (nowde#t-058): one sender per run. The cleanup used to send a bare `auto`: a DevKit the run
+# made a master stayed a beaconing legacy sender, an AtomS3R kept as slave came back a master, and
+# every slave of the next run locked onto it. Now: SET_ROLE slave (clears the sender), then the
+# node's own role -- `auto` when auto resolves to it, else that role pinned.
+fd = FakeNode('CF008C', 'hplayer2', role='legacy', auto_as='legacy')        # a DevKit, stored auto
+fr = FakeNode('034FE4', '*', role='slave', auto_as='master')                # the AtomS3R, kept as slave
+fl2 = FakeNode('99B52C', '-', role='slave', auto_as='slave')                # a Lite, stored auto
+nb.take_all({'checks': []}, [(fd, 'master'), (fr, 'slave'), (fl2, 'slave')])
+fr.send(nx.set_role('master'))                                              # the run made it a master too
+nb._restore([fd, fr, fl2])
+check(fd.role == 'legacy' and not fd.sender, f"restore: the DevKit back to legacy and no longer a sender "
+      f"(role {fd.role}, sender {fd.sender})")
+check(fr.role == 'slave' and not fr.sender, f"restore: the AtomS3R back to slave, not auto's master ({fr.role})")
+check(fl2.role == 'slave' and fl2.sent[-2][2] == 0x7F, "restore: a node auto resolves right stays stored auto")
+check(fd.layer == 'hplayer2' and fr.layer == '*' and not nb._roles_before, "restore: layers back, nothing remembered")
+_rel, nb.ORIGIN_RELEASE_S = nb.ORIGIN_RELEASE_S, 0.0
+r1 = {'checks': []}
+ok1 = nb.no_other_sender(r1, [FakeNode('CD83FC', '-', origin='034FE4', since_sync=300)], allowed=('26B8F8',))
+r2 = {'checks': []}
+ok2 = nb.no_other_sender(r2, [FakeNode('CD83FC', '-', origin='26B8F8', since_sync=300), FakeNode('034FE4', '*')],
+                         allowed=('26B8F8',))
+r3 = {'checks': []}
+ok3 = nb.no_other_sender(r3, [FakeNode('CD83FC', '-', origin='26B8F8', since_sync=900)])
+r6 = {'checks': []}   # 14/12 22:5x: the origin is memory -- B, quiet since its run, must not stop the next one
+ok6 = nb.no_other_sender(r6, [FakeNode('034FE4', '-', origin='26B8F8', since_sync=0x3FFF)], allowed=('CF008C',))
+nb.ORIGIN_RELEASE_S = _rel
+check(not ok1 and not r1['checks'][-1]['pass'] and '03:4F:E4' in r1['checks'][-1]['detail'],
+      f"sender check: a slave on a foreign master stops the run ({r1['checks'][-1]['detail']})")
+check(ok2 and r2['checks'][-1]['pass'], "sender check: a slave on the run's master, or on nobody, passes")
+check(not ok3, "sender check: listen (no master of its own yet) refuses any live origin")
+check(ok6, "sender check: a remembered origin with no MEDIA_SYNC for 16 s is not a live sender")
+fq1, fq2 = FakeNode('CF008C', '-'), FakeNode('034FE4', '-')
+r4, r5 = {'checks': []}, {'checks': []}
+nb.check_nomem(r4, 'no NO_MEM', [fq1])
+fq2.logs = [(0.0, '[RELAY] suppressed'), (1.0, 'esp_now_send NO_MEM')]
+nb.check_nomem(r5, 'no NO_MEM', [fq1, fq2])
+check(r4['checks'][-1]['pass'] is None and 'not measurable' in r4['checks'][-1]['detail'],
+      "NO_MEM: a node with no log over MIDI (a DevKit) reads not measurable, never PASS")
+check(r5['checks'][-1]['pass'] is False and 'not measurable on Nowde - CF008C' in r5['checks'][-1]['detail'],
+      "NO_MEM: counted on the nodes that log, the mute one named")
 
 # 26/11 rig (#t-057): a slave repeats the stopped CC#100=0 only to a host heard within 5 s, and
 # `listen` sent nothing — 0-10 repeats in 60 s on every slave. The judge is now the slaves' host,

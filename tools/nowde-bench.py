@@ -32,6 +32,14 @@ master re-sends the last value of every controller its host ever sent (0x04 SNAP
 deduplicated by design), so the sweep's controller is parked on a value outside the ledger
 before the show and after the sweep: the snapshot then only ever repeats the park.
 
+One sender per run (14/12 rig, nowde#t-058). A slave locks the first master it hears, so a show
+command first checks that no judged slave follows a sender outside the run (« no other sender live
+in the room ») and stops if one does; after, every node goes SET_ROLE slave (the one live path that
+clears a sender) and then back to its own role, never a bare `auto` (an AtomS3R resolves to master).
+The show commands refuse while this host's usbfix is armed, as `ota` does: it re-enumerates a master,
+whose host gets its table and no HELLO. NO_MEM is « not measurable » on a node that streams no log
+over MIDI (a DevKit logs on its COM port).
+
 Every node a show check touches is put on the show's layer (`nowde-bench`) and put back on its
 own after: a slave follows MEDIA_SYNC only on its layer (or "*"), and a master stamps its 0x04
 events with its own (25/11 rig: a slave left on "-" heard nothing). `walk` streams on "*", since
@@ -65,6 +73,8 @@ MS_RATE_HZ = 10
 SHOW_LAYER = 'nowde-bench'   # every show check runs here; take() moves the nodes, _restore() back
 WALK_LAYER = '*'             # the walk's far node is out of reach: the wildcard reaches any layer
 OTA_MAX_RESENDS = 50         # a node that acks late on every chunk: stop and say so, never crawl
+ORIGIN_LOCK_MS = 2000        # nowde_config.h ORIGIN_LOCK_RELEASE_MS: a slave holds a master this long after it
+ORIGIN_RELEASE_S = 2.5       # ... so a check waits that out, + margin
 
 
 class CouldNotRun(Exception):
@@ -500,12 +510,17 @@ def _open(patterns):
 
 
 _layers_before = {}   # port pattern -> the layer the node stood on before take() moved it
+_roles_before = {}    # port pattern -> the role its HELLO showed before take() (resolved: slave|master|legacy)
 
 
 def take(p, role, layer=SHOW_LAYER):
     """Put p in `role` on the show's layer, remembering the layer it stood on for _restore. SET_ROLE
     answers CONFIG_STATE (the layer before); SET_LOCAL_LAYER answers it again (the layer now),
-    which is what this returns. The layer is stored in NVS: it survives an LR restart."""
+    which is what this returns. The layer is stored in NVS: it survives an LR restart.
+    The role it stood in is remembered too (its HELLO, resolved), so _restore puts back the node's
+    own role rather than `auto` (14/12 rig: `auto` made an AtomS3R kept as slave a master)."""
+    if p.pattern not in _roles_before:
+        _roles_before[p.pattern] = (p.info or p.hello() or {}).get('role')
     mark = p.mark()
     p.send(nx.set_role(role))
     cs = p.wait_for(nx.CMD_CONFIG_STATE, 1.0, mark) or {}
@@ -523,14 +538,89 @@ def take_all(report, pairs):
               f"was {_layers_before.get(p.pattern)!r}, now {got!r}")
 
 
+def _set_role(p, role):
+    """SET_ROLE and the role its CONFIG_STATE answers (resolved), None if it did not answer."""
+    mark = p.mark()
+    p.send(nx.set_role(role))
+    return (p.wait_for(nx.CMD_CONFIG_STATE, 1.0, mark) or {}).get('role')
+
+
 def _restore(ports):
+    """Every node back as the run found it, and no node left a sender (14/12 rig, nowde#t-058).
+    SET_ROLE slave first: applyRole(SLAVE) is the only live path that clears senderModeEnabled, and
+    a legacy node a run made a master keeps beaconing until it restarts otherwise -- every slave of
+    the next run then locks onto it. Then the role it had: `auto` when auto resolves to it (a DevKit's
+    `legacy`), else that role pinned (an AtomS3R kept as slave: auto resolves it to master)."""
     for p in ports:
         p.send(nx.set_log(False))
-        p.send(nx.set_role('auto'))
-        before = _layers_before.pop(p.pattern, None)
-        if before and before != SHOW_LAYER:
-            p.send(nx.set_local_layer(before))
+        _set_role(p, 'slave')
+        before = _roles_before.pop(p.pattern, None)
+        if before in ('legacy', 'slave', 'master'):
+            got = _set_role(p, 'auto')
+            if before != 'legacy' and got != before:
+                _set_role(p, before)
+        elif before is None:
+            _set_role(p, 'auto')      # never heard its role: the board default, as before 14/12
+        layer = _layers_before.pop(p.pattern, None)
+        if layer and layer != SHOW_LAYER:
+            p.send(nx.set_local_layer(layer))
     time.sleep(0.3)
+
+
+def no_other_sender(report, slaves, allowed=()):
+    """No judged slave is taking MEDIA_SYNC from a sender outside the run (`allowed`: node ids of
+    the run's own masters). A slave locks the first master it hears and holds it while it keeps
+    talking: a node another run left a sender held every slave of the 14/12 rig and the show reached
+    nobody. CONFIG_STATE's origin is only the last master followed (the lock gives way lazily, when
+    another one's MEDIA_SYNC comes after ORIGIN_LOCK_RELEASE_MS of quiet), so a foreign origin counts
+    only while the slave's HELLO says it took a MEDIA_SYNC within that window: then it is live.
+    The slaves already stand on the show's layer: the firmware checks the layer before the origin,
+    so only a sender on that layer can hold them. Returns False when one does: the caller stops."""
+    time.sleep(ORIGIN_RELEASE_S)
+    foreign = []
+    for p in slaves:
+        mark = p.mark()
+        p.send(nx.set_local_layer(SHOW_LAYER))
+        origin = (p.wait_for(nx.CMD_CONFIG_STATE, 1.0, mark) or {}).get('origin')
+        mac = (origin or '').replace(':', '').upper()
+        if not mac or any(i and mac.endswith(i.upper()) for i in allowed):
+            continue
+        h = p.hello() or {}
+        if hears_sync(h, ORIGIN_LOCK_MS):
+            foreign.append(f"{p.name} follows {origin} ({h.get('ms_since_sync')} ms since its MEDIA_SYNC)")
+    check(report, 'no other sender live in the room', not foreign,
+          '; '.join(foreign) + (' -- set that node slave (or restart it), then run again' if foreign else '')
+          or "every judged slave free, on the run's master, or on a quiet one")
+    return not foreign
+
+
+def hears_sync(info, within_ms=2000):
+    """A HELLO says this node took a MEDIA_SYNC in the last `within_ms` (0x3FFF = never / >= 16.4 s)."""
+    ms = (info or {}).get('ms_since_sync')
+    return ms is not None and ms < within_ms
+
+
+def check_nomem(report, name, ports):
+    """NO_MEM is read off the LOG frames a node streams over MIDI after SET_LOG. A DevKit-C1 logs on
+    UART0 by design (nowde_config.h: native USB carries MIDI only), so it sends none: its NO_MEM is
+    not measurable here, never a PASS (14/12: drive's master check passed on a log it never had)."""
+    logged = [p for p in ports if p.logs]
+    mute = [p.name for p in ports if not p.logs]
+    n = sum(p.log_count('NO_MEM|enqueue FAILED') for p in logged)
+    if not logged:
+        check(report, name, None, f"not measurable: no log over MIDI from {', '.join(mute)} "
+                                  f"(a DevKit logs on its COM port)")
+        return
+    check(report, name, n == 0, f"{n} line(s)" + (f"; not measurable on {', '.join(mute)}" if mute else ''))
+
+
+def refuse_if_usbfix():
+    """A show on a host whose usbfix is armed is judged with the node re-enumerated under it: its
+    « silent node » rule counts HELLOs, and a master answers its host with the table only (14/12
+    bench-02: B re-enumerated every 2 min while it drove; pi-tools#t-076)."""
+    if usbfix_armed():
+        raise CouldNotRun("usbfix is armed on this host: `sudo touch /run/usbfix.inhibit` first "
+                          "(and `sudo rm` it after) -- it re-enumerates a node mid-run")
 
 
 def cmd_nodes(a):
@@ -554,6 +644,7 @@ def _script(a):
 
 
 def cmd_accept(a):
+    refuse_if_usbfix()
     report = {'command': 'accept', 'checks': []}
     master = Port(a.master)
     slaves = _open(a.slave)
@@ -561,6 +652,11 @@ def cmd_accept(a):
     allp = [master] + slaves + ([second] if second else [])
     report['nodes'] = [hello_row(p.name, p.hello()) for p in allp]
     take_all(report, [(master, 'master')] + [(p, 'slave') for p in slaves + ([second] if second else [])])
+    if not no_other_sender(report, slaves + ([second] if second else []), allowed=(node_id_of(master),)):
+        _restore(allp)
+        for p in allp:
+            p.close()
+        return finish(report, a.report)
     for p in allp:
         p.send(nx.set_log(True))
     time.sleep(1.0)
@@ -580,8 +676,7 @@ def cmd_accept(a):
     if spread:
         check(report, 'fire-time spread between two slaves', None,
               f"mean {spread['mean']} / p95 {spread['p95']} / max {spread['max']} ms over {spread['n']} events")
-    nomem = sum(p.log_count('NO_MEM|enqueue FAILED') for p in allp)
-    check(report, 'no NO_MEM in any node log', nomem == 0, f"{nomem} line(s)")
+    check_nomem(report, 'no NO_MEM in any node log', allp)
     _restore(allp)
     for p in allp:
         p.close()
@@ -589,6 +684,7 @@ def cmd_accept(a):
 
 
 def cmd_drive(a):
+    refuse_if_usbfix()
     report = {'command': 'drive', 'checks': []}
     master = Port(a.master)
     report['nodes'] = [hello_row(master.name, master.hello())]
@@ -603,8 +699,7 @@ def cmd_drive(a):
           any(r['sync_quality'] == SYNC_LOCKED for r in report['table'] or []),
           ', '.join(f"{r['mac'][-8:]} q{r['sync_quality']} gaps {r['sync_gaps']} {r['rssi']} dBm"
                     for r in report['table'] or []) or 'empty table')
-    nomem = master.log_count('NO_MEM|enqueue FAILED')
-    check(report, 'no NO_MEM in the master log', nomem == 0, f"{nomem} line(s)")
+    check_nomem(report, 'no NO_MEM in the master log', [master])
     _restore([master])
     master.close()
     return finish(report, a.report)
@@ -613,9 +708,15 @@ def cmd_drive(a):
 def cmd_listen(a):
     """Delivery only: lock, index, stop, 1 Hz, gaps, events — on this host's clock alone. This
     host is each slave's host for the run (HostLink): the 1 Hz stop is only owed to a linked one."""
+    refuse_if_usbfix()
     report = {'command': 'listen', 'checks': []}
     slaves = _open(a.slave)
     take_all(report, [(p, 'slave') for p in slaves])
+    if not no_other_sender(report, slaves):   # listen starts first: any master heard now is not the run's
+        _restore(slaves)
+        for p in slaves:
+            p.close()
+        return finish(report, a.report)
     for p in slaves:
         p.send(nx.set_log(True))
     before = {p.name: (p.hello() or {}).get('sync_gaps') for p in slaves}
@@ -701,6 +802,7 @@ def stream(master, seconds, events=None, layer=SHOW_LAYER):
 
 
 def cmd_lr(a):
+    refuse_if_usbfix()
     report = {'command': 'lr', 'checks': []}
     lr_on = a.mode
     A, la = set_lr(a.a, lr_on)
@@ -746,6 +848,8 @@ def cmd_lr(a):
         g1 = (A.hello() or {}).get('sync_gaps') or 0
         got = sum(1 for _, m in A.since(m0) if m.type == 'control_change' and m.control == EVENT_CC)
         nomem = A.log_count('NO_MEM|enqueue FAILED') + B.log_count('NO_MEM|enqueue FAILED')
+        if not (A.logs or B.logs):
+            nomem = 'not measurable (no log over MIDI: a DevKit logs on its COM port)'
         report.setdefault('airtime', {})[mode] = {'gaps': g1 - g0, 'cc_sent': sent, 'cc_received': got,
                                                   'no_mem': nomem, 'started': t0}
         check(report, f"3. airtime at {mode}: gaps, CC delivered, NO_MEM", None,
@@ -807,6 +911,7 @@ def pair_offsets(ta, tc, max_dt=0.05):
 # ---- relay (meshmask builds) ----------------------------------------------------------
 
 def cmd_relay(a):
+    refuse_if_usbfix()
     report = {'command': 'relay', 'checks': []}
     P = _open(a.chain)
     if len(P) != 3:
@@ -814,6 +919,11 @@ def cmd_relay(a):
     for p in P:
         p.send(nx.set_neighbours())
     take_all(report, [(p, 'slave') for p in P])
+    if not no_other_sender(report, P):
+        _restore(P)
+        for p in P:
+            p.close()
+        return finish(report, a.report)
     macs = {}
     for k in (0, 1):   # P1's table names P2 and P3, P2's names P1: full MACs without QUERY_CONFIG
         P[k].send(nx.set_role('master'))
