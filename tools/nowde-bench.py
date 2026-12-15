@@ -783,8 +783,10 @@ def set_lr(pattern, mode, port=None, timeout=40.0):
     return q or Port(pattern, wait_s=5.0), None
 
 
-def stream(master, seconds, events=None, layer=SHOW_LAYER):
-    """MEDIA_SYNC at MS_RATE_HZ for `seconds`; `events` = a plan sent back to back each 5 ms."""
+def stream(master, seconds, events=None, layer=SHOW_LAYER, stop=True):
+    """MEDIA_SYNC at MS_RATE_HZ for `seconds`; `events` = a plan sent back to back each 5 ms.
+    Ends with the stop frame unless stop=False: a slave's HELLO read after it is a stopped node's
+    (nodeSyncQuality: not playing = NONE), so a check of live sync reads first, then stop_stream()."""
     t0, nxt, ei = time.time(), 0.0, 0
     while time.time() - t0 < seconds:
         st = time.time() - t0
@@ -797,8 +799,13 @@ def stream(master, seconds, events=None, layer=SHOW_LAYER):
             time.sleep(0.005)
         else:
             time.sleep(0.01)
-    master.send(nx.media_sync(layer, 0, 0, False))
+    if stop:
+        stop_stream(master, layer)
     return t0, ei
+
+
+def stop_stream(master, layer=SHOW_LAYER):
+    master.send(nx.media_sync(layer, 0, 0, False))
 
 
 def cmd_lr(a):
@@ -809,23 +816,29 @@ def cmd_lr(a):
     B, lb = set_lr(a.b, 'off')
     C = None
     take_all(report, [(B, 'master'), (A, 'slave')])
-    # 1 + 6: an LR node and a plain one must not hear each other, and the LR one shows it.
-    stream(B, a.settle)
-    rs = B.running_state()
+    # 1 + 6: an LR node and a plain one must not hear each other, and the LR one shows it. A's HELLO
+    # is read while B still plays (well inside LINK_LOST_TIMEOUT_MS), never after the stop frame: a
+    # stopped node reports sync NONE whatever it hears (14/12: checks 1, 2b and 6 read a stopped A).
+    stream(B, a.settle, stop=False)
     ha = A.hello() or {}
+    rs = B.running_state()
+    stop_stream(B)
     heard = heard_in(rs, node_id_of(A))
     check(report, f"1. LR {lr_on} vs plain: they do not hear each other",
           not heard and ha.get('sync_quality') != SYNC_LOCKED,
           f"A sync {ha.get('sync_quality')}, A in B's table: {heard}")
-    check(report, "6. the lone LR node says so (HELLO lr + link lost)",
-          ha.get('lr_mode') == lr_on and bool(ha.get('link_lost', True)),
-          f"lr {ha.get('lr_mode')}, link_lost {ha.get('link_lost')}")
+    # « Alone » = LR on and no MEDIA_SYNC heard. Not link_lost: the firmware sets it only on a node that
+    # lost its master WHILE PLAYING (main.cpp), so a node that never heard one reports False (14/12 FAIL).
+    check(report, "6. the lone LR node says so (HELLO lr on, no MEDIA_SYNC heard)",
+          ha.get('lr_mode') == lr_on and not hears_sync(ha),
+          f"lr {ha.get('lr_mode')}, {ha.get('ms_since_sync')} ms since a MEDIA_SYNC, link_lost {ha.get('link_lost')}")
     # 2: both LR lock, the clock included.
     B, lb = set_lr(a.b, lr_on, B)
     B.send(nx.set_role('master'))
-    stream(B, a.settle)
-    rs = B.running_state()
+    stream(B, a.settle, stop=False)
     ha = A.hello() or {}
+    rs = B.running_state()
+    stop_stream(B)
     rec = judge_lock(report, f"2. both LR {lr_on}: A", rs, node_id_of(A))
     check(report, "2. A reports LOCKED itself (the clock's broadcast peer flows in LR)",
           ha.get('sync_quality') == SYNC_LOCKED, f"sync {ha.get('sync_quality')}, rssi {ha.get('rssi')} dBm")
